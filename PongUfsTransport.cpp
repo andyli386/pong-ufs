@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -21,6 +22,7 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/types.h>
 #include "../PongProbe.h"
@@ -34,16 +36,22 @@ namespace {
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "SmmuTakeover.h"
+#include "ModemFirmwareBounds.h"
+
+// Thor factory NV lives on an independent read-only UFS LUN.
+static constexpr unsigned kFactoryNvLun = 5;
+static constexpr uint64_t kFactoryNvLunBlocks = 8192;
+static constexpr uint32_t kFactoryNvBlockBytes = 4096;
 static UfsRootDiagnostics gRootDiagnostic;
 struct UfsHost {
   OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
   uintptr_t hc = 0, smmu = 0, cb = 0;
   IOBufferMemoryDescriptor *dma = nullptr;
   uint8_t *virt = nullptr;
-  uint64_t phys = 0, blocks = 0;
+  uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0, modemFirmwareBlocks = 0;
   IOLock *lock = nullptr;
   bool ready = false, poisoned = false;
-  bool writable = false;
+  bool writable = false, modemFirmwareGptVerified = false;
 };
 static UfsHost gHost;
 static uint32_t gWifiUfsReady;
@@ -115,6 +123,9 @@ static void hostWrite(unsigned offset, uint32_t value) { write32(gHost.hc, offse
 #include "RootQueue.h"
 #include "RootCommands.h"
 #include "RootLayout.h"
+#include "FactoryNvLayout.h"
+#include "FactoryNvAccess.h"
+#include "ModemFirmwareAccess.h"
 
 static bool transportFailure(const char *why) {
   gHost.ready = false;
@@ -620,3 +631,14 @@ extern "C" bool pong_ufs_transport_start(IOService *provider) {
 }
 
 extern "C" bool pong_ufs_ready(void) { return __atomic_load_n(&gWifiUfsReady,__ATOMIC_ACQUIRE)!=0; }
+
+// The RMTFS layer supplies a partition slot, never an arbitrary LUN or LBA.
+extern "C" int pong_ufs_factory_nv(unsigned slot, uint64_t offset, void *dst, uint32_t count, uint64_t *bytes)
+{
+  return factoryNvAccess(slot, offset, dst, count, bytes);
+}
+
+extern "C" void pong_thor_modem_fw_preflight(void)
+{
+  modemFirmwarePreflight();
+}

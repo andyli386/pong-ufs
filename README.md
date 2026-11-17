@@ -1,6 +1,6 @@
 # NativeUfs
 
-SM8475 UFS 主控制器传输层与 SMMU takeover：只发只读存储命令，为 XNU 提供根卷传输。
+SM8475 UFS 主控制器传输层与 SMMU takeover：为 XNU 提供根卷传输。SHNGROOT 窗口写入由启动参数控制。
 
 ## 适配硬件
 
@@ -29,6 +29,13 @@ Pong 专属实现，上游没有对应组件（`UniXNU/ShengUfs` 是 SM8550 的�
 - `RootQueue.h`、`RootCommands.h`、`TransferPoll.h`、`RootTransportLayout.h`：队列接管、命令路径、单槽完成策略与 UCD/PRDT/DMA 布局；宿主故障注入工装复用同一份代码，只替换 MMIO 与同步原语。
 - `RootDiagnostics.h`：被动快照格式化，不做任何信任或发布判断。
 - `SmmuTakeover.h`：从 UEFI 接过 SMMU 的上下文编程，PongPower、PongUsb、PongWifi 共用。
+
+### Thor 原厂 NV
+
+`pong_ufs_factory_nv` 为 RMTFS 提供 Thor LUN 5 的四个分区级只读接口，
+依序对应 `modemst1`、`modemst2`、`fsg` 和 `fsc`。首次请求前在现有 UFS
+控制器锁内校验容量和主备 GPT，两份分区表需一致并通过 CRC。读取按分区
+边界和 128 KiB 请求上限约束。数据服务和真机读取尚待验证。
 
 ## 许可
 
