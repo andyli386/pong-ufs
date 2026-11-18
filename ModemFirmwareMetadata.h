@@ -6,6 +6,8 @@ static constexpr unsigned kThorModemMdtPrefixBytes = 1076;
 static constexpr unsigned kThorModemDigestTableOffset = kThorModemMdtPrefixBytes + 288;
 static constexpr unsigned kThorModemDigestBytes = 48;
 static constexpr unsigned kThorModemMdtHeaders = 32;
+static constexpr uint64_t kThorModemBase = 0x8bc00000;
+static constexpr uint64_t kThorModemEnd = 0x9ee00000;
 
 static const uint8_t kThorModemMdtDigest[] = {
     0x11, 0x58, 0x0f, 0x3e, 0xea, 0x62, 0x14, 0x0d,
@@ -31,8 +33,8 @@ static const uint8_t *thorModemSignedDigest(const ThorModemFatMetadata &metadata
 static bool thorModemMdtLayout(const ThorModemFatMetadata &metadata)
 {
   const auto *mdt = metadata.mdt;
-  constexpr uint64_t base = 0x8bc00000;
-  constexpr uint64_t end = 0x9ee00000;
+  constexpr uint64_t base = kThorModemBase;
+  constexpr uint64_t end = kThorModemEnd;
   constexpr unsigned headerCount = kThorModemMdtHeaders;
   constexpr unsigned headerBytes = 32;
   constexpr unsigned prefixBytes = kThorModemMdtPrefixBytes;

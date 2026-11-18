@@ -26,6 +26,7 @@
 #include <sys/param.h>
 #include <sys/types.h>
 #include "../PongProbe.h"
+#include "ThorModemFirmwareLoad.h"
 // Power/USB/WLAN share the Apps SMMU. UFS also builds without that optional
 // aggregate, so weak imports retain the single-owner storage-only profile.
 extern "C" bool pong_smmu_lease_lock(void) __attribute__((weak_import));
@@ -643,4 +644,14 @@ extern "C" int pong_ufs_factory_nv(unsigned slot, uint64_t offset, void *dst, ui
 extern "C" void pong_thor_modem_fw_preflight(void)
 {
   modemFirmwarePreflight();
+}
+
+extern "C" int pong_thor_modem_load_firmware(uint64_t base, uint64_t length,
+                                             ThorModemWrite write, void *context)
+{
+#if defined(THOR_MODEM_PREFLIGHT_SLOT) && (THOR_MODEM_PREFLIGHT_SLOT == 0 || THOR_MODEM_PREFLIGHT_SLOT == 1)
+  return modemFirmwareLoad(base, length, write, context);
+#else
+  return ENOTSUP;
+#endif
 }
