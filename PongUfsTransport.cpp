@@ -31,6 +31,7 @@
 extern "C" bool pong_smmu_lease_lock(void) __attribute__((weak_import));
 extern "C" void pong_smmu_lease_unlock(void) __attribute__((weak_import));
 extern "C" bool thor_modem_dma_lease(unsigned, uint64_t, uint64_t *) __attribute__((weak_import));
+extern "C" void pong_thor_mss_after_metadata(void) __attribute__((weak_import));
 
 namespace {
 #include "RootTransportLayout.h"

@@ -267,14 +267,17 @@ static void modemFirmwareFullVerify(thread_call_param_t, thread_call_param_t)
     error = "read-budget";
   IOLog("THOR MODEM FW V174: slot=%c state=%s pieces=%u bytes=%u piece-mask=0x%08x block-reads=%u\n",
         'a' + slot, error ? error : "all-segment-hashes-match", pieces, bytes, mask, probe->reads);
+  uint64_t metadataPhysical = 0;
   if (!error) {
-    uint64_t physical = 0;
-    const char *state = modemFirmwareStageMetadata(probe->metadata, physical);
+    const char *state = modemFirmwareStageMetadata(probe->metadata, metadataPhysical);
     IOLog("THOR MODEM FW V182: slot=%c pas=4 metadata=%s physical=0x%llx bytes=%zu\n",
-          'a' + slot, state, static_cast<unsigned long long>(physical),
-          physical ? sizeof(probe->metadata.mdt) : size_t(0));
+          'a' + slot, state, static_cast<unsigned long long>(metadataPhysical),
+          metadataPhysical ? sizeof(probe->metadata.mdt) : size_t(0));
   }
   modemFirmwareFinish(probe);
+  // Staging sets its output address only after readback of the whole image.
+  if (metadataPhysical && pong_thor_mss_after_metadata)
+    pong_thor_mss_after_metadata();
 }
 #endif
 
