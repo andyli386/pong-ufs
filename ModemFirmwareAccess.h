@@ -172,6 +172,45 @@ static void modemFirmwareFinish(ModemFirmwareProbe *probe)
 }
 
 #if defined(THOR_MODEM_PREFLIGHT_SLOT) && (THOR_MODEM_PREFLIGHT_SLOT == 0 || THOR_MODEM_PREFLIGHT_SLOT == 1)
+// Called once on the full-verification worker after the selected image passed
+// GPT, pinned MDT, segment geometry, and every segment hash.  The selected
+// split MDT already consists of the ELF/program headers followed by the hash
+// segment, as required by Qualcomm's metadata loader.
+static const char *modemFirmwareStageMetadata(const ThorModemFatMetadata &metadata,
+                                             uint64_t &physical)
+{
+  constexpr uint32_t leaseBytes = 0x10000; // kind 0 of thor_modem_dma_lease
+  constexpr uint32_t pageBytes = 4096;
+  constexpr size_t bytes = sizeof(metadata.mdt);
+  constexpr size_t mappedBytes = (bytes + pageBytes - 1) & ~(size_t(pageBytes) - 1);
+  static_assert(bytes % 4 == 0 && mappedBytes <= leaseBytes);
+  physical = 0;
+  uint64_t base = 0;
+  if (!thor_modem_dma_lease || !thor_modem_dma_lease(0, leaseBytes, &base) ||
+      !base || (base & (pageBytes - 1)) || base > 0x100000000ULL - leaseBytes)
+    return "lease-unavailable";
+
+  OSSharedPtr<IOMemoryMap> mapping;
+  const uintptr_t address = mapPhys(base, mappedBytes, mapping);
+  if (!address || !mapping || mapping->getLength() != mappedBytes)
+    return "map-failed";
+  auto *words = reinterpret_cast<volatile uint32_t *>(address);
+  for (size_t off = 0; off < mappedBytes; off += 4)
+    words[off / 4] = off < bytes ? le32(metadata.mdt + off) : 0;
+  __asm__ volatile("dsb sy" ::: "memory");
+  for (size_t off = 0; off < mappedBytes; off += 4) {
+    const uint32_t expected = off < bytes ? le32(metadata.mdt + off) : 0;
+    if (words[off / 4] != expected) {
+      for (size_t i = 0; i < mappedBytes / 4; ++i)
+        words[i] = 0;
+      __asm__ volatile("dsb sy" ::: "memory");
+      return "readback-mismatch";
+    }
+  }
+  physical = base;
+  return "staged";
+}
+
 static void modemFirmwareFullVerify(thread_call_param_t, thread_call_param_t)
 {
   const unsigned slot = THOR_MODEM_PREFLIGHT_SLOT;
@@ -228,6 +267,13 @@ static void modemFirmwareFullVerify(thread_call_param_t, thread_call_param_t)
     error = "read-budget";
   IOLog("THOR MODEM FW V174: slot=%c state=%s pieces=%u bytes=%u piece-mask=0x%08x block-reads=%u\n",
         'a' + slot, error ? error : "all-segment-hashes-match", pieces, bytes, mask, probe->reads);
+  if (!error) {
+    uint64_t physical = 0;
+    const char *state = modemFirmwareStageMetadata(probe->metadata, physical);
+    IOLog("THOR MODEM FW V182: slot=%c pas=4 metadata=%s physical=0x%llx bytes=%zu\n",
+          'a' + slot, state, static_cast<unsigned long long>(physical),
+          physical ? sizeof(probe->metadata.mdt) : size_t(0));
+  }
   modemFirmwareFinish(probe);
 }
 #endif

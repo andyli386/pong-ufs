@@ -19,6 +19,8 @@ Pong 专属实现，上游没有对应组件（`UniXNU/ShengUfs` 是 SM8550 的�
 
 构建、接口与组件目录见 [UniXNU 组件目录](https://unixnu.com/reference/components)，板级输入与编译入口在 [UniXNU-pong](https://github.com/Chengdong-Yu/UniXNU-pong)。
 
+在 Thor 的指定槽位通过完整的 MDT 和 27 个固件分片校验后，后台线程将 5,884 字节 PAS4 元数据写入内核预留的低地址暂存区，并回读核对。真机结果由 `THOR MODEM FW V182` 记录。
+
 ## 实现细节
 
 ### 文件
