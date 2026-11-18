@@ -288,6 +288,8 @@ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
     if (write) {
       // Limit individual stores and leave padding/gaps between segments alone.
       for (uint32_t done = 0; done != zeroBytes;) {
+        if (mach_absolute_time() >= probe.deadline)
+          return "deadline";
         const uint32_t left = zeroBytes - done;
         const uint32_t n = left < 65536 ? left : 65536;
         if (!write(context, offset + fileBytes + done, nullptr, n))
@@ -300,7 +302,9 @@ static const char *modemFirmwareTransfer(ModemFirmwareProbe &probe,
   }
   if (!error && (counts.loads != 30 || counts.pieces != 27 || counts.bytes != 109060028))
     error = "segment-coverage-mismatch";
-  if (error && mach_absolute_time() >= probe.deadline)
+  // The final destination callback may consume the remaining time after
+  // the last UFS read. Never acknowledge an overdue load as complete.
+  if (mach_absolute_time() >= probe.deadline)
     error = "deadline";
   else if (error && probe.reads > probe.readBudget)
     error = "read-budget";
