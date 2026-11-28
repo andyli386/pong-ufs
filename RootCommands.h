@@ -217,12 +217,15 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
                memcmp(cdb, tur, sizeof(tur)) == 0) ||
               (cdbLength == sizeof(capacity) && direction == 2 && dataBytes == 8 &&
                memcmp(cdb, capacity, sizeof(capacity)) == 0);
-    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 &&
-        !cdb[1] && !cdb[6] && !cdb[9] && gHost.modemFirmwareBlocks == kModemFirmwareLunBlocks) {
+    // READ(10): the firmware slots, as before, or (THOR OS PATCH V249) blocks of the boot image inside the
+    // patch's range.
+    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 && !cdb[1] && !cdb[6] && !cdb[9]) {
       const uint64_t lba = loadBe32(cdb + 2);
       const uint32_t blocks = (uint32_t(cdb[7]) << 8) | cdb[8];
       allowed = dataBytes == blocks * kModemFirmwareBlockBytes &&
-          modemFirmwareReadAllowed(lba, blocks, gHost.modemFirmwareGptVerified);
+          ((gHost.modemFirmwareBlocks == kModemFirmwareLunBlocks &&
+            modemFirmwareReadAllowed(lba, blocks, gHost.modemFirmwareGptVerified)) ||
+           bootImageReadAllowed(lba, blocks));
     }
   }
   if (!allowed) return kIOReturnUnsupported;
@@ -314,6 +317,19 @@ static IOReturn hostRead4kLocked (uint8_t lun, uint64_t lba, uint32_t blocks)
                       0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
   uint32_t scsi = 0;
   return hostScsi (lun, cdb, 10, true, blocks * 4096U, 1000000, &scsi);
+}
+
+// THOR OS PATCH V249: whole blocks of the boot image, inside the patch's range (hostScsiDir decides), into the
+// shared DMA payload.  The firmware LUN's block count is established by the modem preflight, which runs later, so
+// this way does not depend on it.  The caller holds gHost.lock.
+static IOReturn hostReadBoot4kLocked (uint64_t lba, uint32_t blocks)
+{
+  if (!gHost.ready || gHost.poisoned || !blocks || blocks > kDataMax / 4096 ||
+      lba > 0xffffffffULL - (blocks - 1)) return kIOReturnBadArgument;
+  uint8_t cdb[10] = { 0x28, 0, uint8_t (lba >> 24), uint8_t (lba >> 16), uint8_t (lba >> 8), uint8_t (lba),
+                      0, uint8_t (blocks >> 8), uint8_t (blocks), 0 };
+  uint32_t scsi = 0;
+  return hostScsi (kModemFirmwareLun, cdb, 10, true, blocks * 4096U, 1000000, &scsi);
 }
 
 // Bring-up reads still copy into a caller-owned buffer.

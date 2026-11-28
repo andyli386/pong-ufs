@@ -44,3 +44,18 @@ static bool modemFirmwareReadAllowed(uint64_t lba, uint32_t blocks, bool verifie
   }
   return false;
 }
+
+// THOR OS PATCH V249: boot_a is a partition of the same LUN, at these 4 KiB blocks of the stock table.  The OS
+// patch is read from it as a file of the boot image's FAT volume, and only inside the range the device tree names
+// (PongUfsTransport.cpp sets it from thor-os-patch-offset and thor-os-patch-bytes).  This is the one allowance
+// for boot_a in hostScsiDir: nothing else of it is ever read, and it is never written.
+static constexpr uint64_t kBootImageFirst4k = 131334;
+static constexpr uint64_t kBootImageBlocks4k = 49152;
+static uint64_t gBootImagePatchFirst4k = 0, gBootImagePatchEnd4k = 0;   // no range while the first is not below the end
+static uint32_t gBootImagePatchShift = 0;                               // the file does not begin at a block's first byte
+
+static bool bootImageReadAllowed(uint64_t lba, uint32_t blocks)
+{
+  return blocks && lba >= gBootImagePatchFirst4k && lba < gBootImagePatchEnd4k &&
+         blocks <= gBootImagePatchEnd4k - lba;
+}

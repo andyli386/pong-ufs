@@ -9,11 +9,13 @@
 #include <IOKit/storage/IOBlockStorageDevice.h>
 #include <IOKit/storage/IOMedia.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
 #include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSIterator.h>
 #include <libkern/c++/OSNumber.h>
@@ -673,13 +675,41 @@ extern "C" int thor_ufs_raw_write (uint64_t byte, const void *data, uint32_t blo
   return status;
 }
 
-// THOR OS PATCH V249: the changed blocks of the system window are a payload of the kernel (bsd/kern/thor_os_patch.h);
-// they are applied before any window is published and mounted.  Both calls run with gHost.lock held by the caller
-// and use the shared DMA payload, which is the caller's buffer.
-extern "C" int thor_os_patch_apply(int (*read_blocks)(void *, uint64_t, uint32_t, uint8_t *),
-                                   int (*write_blocks)(void *, uint64_t, uint32_t, const uint8_t *), void *context,
-                                   uint8_t *buffer, uint32_t buffer_blocks, uint64_t window_bytes)
+// THOR OS PATCH V249: the changed blocks of the system window travel as a file of the boot image's FAT volume
+// (/efi/unixnu/os-patch.bin); the device tree names its place in boot_a, a partition of the firmware LUN
+// (ModemFirmwareBounds.h).  The patch is streamed from there and applied by bsd/kern/thor_os_patch.h before any
+// window is published, so nothing is mounted while the blocks are written.  Nothing is written unless every
+// record of the patch is, right here, the original or already the new content; a failure of the patch is logged
+// and the boot goes on as it was.  The three calls run with gHost.lock held by the kernel's apply and use the
+// shared DMA payload, which is its buffer.
+extern "C" int thor_os_patch_apply(int (*patch_load)(void *, uint64_t, uint32_t, uint8_t *),
+                                   int (*patch_read)(void *, uint64_t, uint32_t, uint8_t *),
+                                   int (*patch_write)(void *, uint64_t, uint32_t, const uint8_t *), void *context,
+                                   uint8_t *buffer, uint32_t buffer_blocks, uint64_t window_bytes,
+                                   uint64_t payload_bytes)
     __attribute__((weak_import));
+
+// The file does not begin at the first byte of a block of the partition (its clusters are not aligned with them):
+// the blocks that hold it are read as they are, kept in a scratch of one block more than the payload, and the
+// caller gets its own blocks shifted into place.  The caller holds gHost.lock; `buffer` is the shared payload.
+static uint8_t gBootImageScratch[(kDataMax / 4096 + 1) * 4096];
+
+static int thorOsPatchLoad(void *context, uint64_t offset, uint32_t blocks, uint8_t *buffer) {
+  const uint64_t raw = gBootImagePatchFirst4k + (gBootImagePatchShift + offset) / 4096;
+  const uint32_t whole = blocks + (gBootImagePatchShift ? 1u : 0u);
+  uint32_t done = 0;
+  (void)context;
+  if ((offset & 4095) || whole > kDataMax / 4096 + 1) return 1;
+  while (done < whole) {
+    uint32_t count = whole - done;
+    if (count > kDataMax / 4096) count = kDataMax / 4096;
+    if (hostReadBoot4kLocked(raw + done, count) != kIOReturnSuccess) return 1;
+    memcpy(gBootImageScratch + size_t(done) * 4096, gHost.virt + kDataOffset, size_t(count) * 4096);
+    done += count;
+  }
+  memcpy(buffer, gBootImageScratch + gBootImagePatchShift, size_t(blocks) * 4096);
+  return 0;
+}
 
 static int thorOsPatchRead(void *context, uint64_t block, uint32_t blocks, uint8_t *buffer) {
   (void)context; (void)buffer;
@@ -689,6 +719,29 @@ static int thorOsPatchRead(void *context, uint64_t block, uint32_t blocks, uint8
 static int thorOsPatchWrite(void *context, uint64_t block, uint32_t blocks, const uint8_t *data) {
   (void)context; (void)data;
   return hostWrite4kLocked(0, gRootWindows[0].baseByte / 4096 + block, blocks) == kIOReturnSuccess ? 0 : 1;
+}
+
+// The device tree names the patch: thor-os-patch-offset (bytes from the start of boot_a, which is the start of the
+// image) and thor-os-patch-bytes.  This sets the range of boot_a that may be read: the whole blocks that hold the
+// file, inside the partition; nothing when the device tree names none or something unusable.
+static bool bootImagePatchRange(uint64_t *payloadBytes) {
+  IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+  auto offset = OSDynamicCast(OSData, chosen ? chosen->getProperty("thor-os-patch-offset") : nullptr);
+  auto bytes = OSDynamicCast(OSData, chosen ? chosen->getProperty("thor-os-patch-bytes") : nullptr);
+  uint32_t at = 0, length = 0;
+  if (chosen) chosen->release();
+  gBootImagePatchFirst4k = gBootImagePatchEnd4k = 0;
+  gBootImagePatchShift = 0;
+  if (!offset || !bytes || offset->getLength() != sizeof at || bytes->getLength() != sizeof length) return false;
+  memcpy(&at, offset->getBytesNoCopy(), sizeof at);
+  memcpy(&length, bytes->getBytesNoCopy(), sizeof length);
+  if (!length || (length & 4095) ||
+      uint64_t(at) + length > kBootImageBlocks4k * 4096ULL) return false;
+  gBootImagePatchFirst4k = kBootImageFirst4k + at / 4096;
+  gBootImagePatchShift = at % 4096;
+  gBootImagePatchEnd4k = gBootImagePatchFirst4k + (gBootImagePatchShift + length + 4095) / 4096;
+  *payloadBytes = length;
+  return true;
 }
 
 extern "C" bool pong_ufs_transport_start(IOService *provider) {
@@ -744,15 +797,44 @@ extern "C" bool pong_ufs_transport_start(IOService *provider) {
     }
     if (!found) return transportFailure("required SHNGROOT window missing");
   }
-  // THOR OS PATCH V249: nothing is written unless every record of the patch is, right here, the original or
-  // already the new content; the storage write path must be enabled (pong_ufs_readwrite).  gRootWindows[0] is
-  // the OS window.  A failure of the patch is logged and leaves the boot as it was.
+  // THOR OS PATCH V249: applied here, before any window is published.  The storage write path must be enabled
+  // (pong_ufs_readwrite) and the first window must be the OS window.  The firmware LUN has to answer with its
+  // stock size first, as the modem preflight requires of it; the reads of the patch are bounded to its range.
   if (&thor_os_patch_apply) {
+    uint64_t payloadBytes = 0;
     IOLockLock(gHost.lock);
-    if (gHost.ready && !gHost.poisoned && gHost.writable && !strcmp(gRootWindows[0].name, "OS") &&
-        !(gRootWindows[0].baseByte & 4095))
-      (void)thor_os_patch_apply(thorOsPatchRead, thorOsPatchWrite, nullptr, gHost.virt + kDataOffset,
-                                kDataMax / 4096, gRootWindows[0].size);
+    if (!bootImagePatchRange(&payloadBytes)) {
+      IOLog("PONG_UFS OS PATCH V249: the device tree names no patch; nothing is written\n");
+    } else if (!gHost.ready || gHost.poisoned || !gHost.writable || strcmp(gRootWindows[0].name, "OS") ||
+               (gRootWindows[0].baseByte & 4095)) {
+      IOLog("PONG_UFS OS PATCH V249: not applied here (transport ready=%d poisoned=%d write path=%d, first window "
+            "%s at %#llx); nothing is written\n", gHost.ready, gHost.poisoned, gHost.writable, gRootWindows[0].name,
+            (unsigned long long)gRootWindows[0].baseByte);
+      PongProbeRecord(9, "thor-os-patch", PongProbeSkip, "the transport cannot write, or the first window is not OS", 0);
+    } else {
+      const uint8_t tur[6] = {}, capacity[10] = {0x25};
+      const uint8_t *dma = gHost.virt + kDataOffset;
+      uint32_t scsi = 0;
+      IOReturn status = hostScsi(kModemFirmwareLun, tur, sizeof(tur), false, 0, 200000, &scsi);
+      if (status == kIOReturnSuccess)
+        status = hostScsi(kModemFirmwareLun, capacity, sizeof(capacity), true, 8, 200000, &scsi);
+      if (status != kIOReturnSuccess) {
+        IOLog("PONG_UFS OS PATCH V249: the firmware LUN did not answer (0x%x); nothing is written\n",
+              (unsigned)status);
+        PongProbeRecord(9, "thor-os-patch", PongProbeFail, "the firmware LUN did not answer", (unsigned)status);
+      } else if (loadBe32(dma) != kModemFirmwareLunBlocks - 1 || loadBe32(dma + 4) != kModemFirmwareBlockBytes) {
+        IOLog("PONG_UFS OS PATCH V249: the firmware LUN reports %x blocks of %x bytes, not the stock %x of 4096; "
+              "nothing is written\n", loadBe32(dma), loadBe32(dma + 4), (unsigned)(kModemFirmwareLunBlocks - 1));
+        PongProbeRecord(9, "thor-os-patch", PongProbeFail, "the firmware LUN is not of the stock size",
+                        (uint64_t)loadBe32(dma) << 32 | loadBe32(dma + 4));
+      } else {
+        const int rc = thor_os_patch_apply(thorOsPatchLoad, thorOsPatchRead, thorOsPatchWrite, nullptr,
+                                           gHost.virt + kDataOffset, kDataMax / 4096, gRootWindows[0].size, payloadBytes);
+        PongProbeRecord(9, "thor-os-patch", rc ? PongProbeFail : PongProbePass,
+                        rc ? "not applied; the kernel's log says why" : "applied: the system window holds the new content",
+                        (uint64_t)(unsigned)rc);
+      }
+    }
     IOLockUnlock(gHost.lock);
   }
   bool rootPublished = false;
