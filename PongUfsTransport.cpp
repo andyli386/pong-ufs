@@ -11,6 +11,7 @@
 #include <IOKit/IOLib.h>
 #include <vm/vm_kern.h>
 #include <kern/clock.h>
+#include <kern/thread_call.h>
 #include <mach/mach_time.h>
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
@@ -21,37 +22,52 @@
 #include <libkern/OSKextLib.h>
 #include <libkern/crypto/sha2.h>
 #include <pexpert/pexpert.h>
+#include <sys/errno.h>
 #include <sys/param.h>
 #include <sys/types.h>
 #include "../PongProbe.h"
+#include "ThorModemFirmwareLoad.h"
 // Power/USB/WLAN share the Apps SMMU. UFS also builds without that optional
 // aggregate, so weak imports retain the single-owner storage-only profile.
 extern "C" bool pong_smmu_lease_lock(void) __attribute__((weak_import));
 extern "C" void pong_smmu_lease_unlock(void) __attribute__((weak_import));
+extern "C" bool thor_modem_dma_lease(unsigned, uint64_t, uint64_t *) __attribute__((weak_import));
+extern "C" void pong_thor_mss_after_metadata(void) __attribute__((weak_import));
+
+extern "C" void pong_thor_wifi_pcie_host(void) __attribute__((weak_import));
+extern "C" void thor_witness_storage(int) __attribute__((weak_import));  // THOR WITNESS V233
 
 namespace {
 #include "RootTransportLayout.h"
 #include "RootDiagnostics.h"
 #include "TransferPoll.h"
 #include "SmmuTakeover.h"
+#include "ModemFirmwareBounds.h"
+
+// Thor factory NV lives on an independent read-only UFS LUN.
+static constexpr unsigned kFactoryNvLun = 5;
+static constexpr uint64_t kFactoryNvLunBlocks = 8192;
+static constexpr uint32_t kFactoryNvBlockBytes = 4096;
 static UfsRootDiagnostics gRootDiagnostic;
 struct UfsHost {
   OSSharedPtr<IOMemoryMap> hcMap, smmuMap;
   uintptr_t hc = 0, smmu = 0, cb = 0;
   IOBufferMemoryDescriptor *dma = nullptr;
   uint8_t *virt = nullptr;
-  uint64_t phys = 0, blocks = 0;
+  uint64_t phys = 0, blocks = 0, factoryNvBlocks = 0, modemFirmwareBlocks = 0;
   IOLock *lock = nullptr;
   bool ready = false, poisoned = false;
-  bool writable = false;
+  bool writable = false, modemFirmwareGptVerified = false;
 };
 static UfsHost gHost;
 static uint32_t gWifiUfsReady;
 static bool gTransportAttempted;
 enum : uint64_t {
-  // Pong LUN0 GPT entry "userdata", captured from this phone in recovery.
-  kPongUserdataFirst4k = 0x413248ULL,
-  kPongUserdataLast4k = 0x75a40eaULL,
+  // THOR: Xiaomi 12S Ultra (thor) LUN0 GPT entry "userdata", observed from
+  // the device transport diagnostic (GPT/read lba=... userdata=2dfa00..7683bfa).
+  // Pong values were 0x413248..0x75a40ea (Nothing Phone 2, recovery capture).
+  kPongUserdataFirst4k = 0x2dfa00ULL,
+  kPongUserdataLast4k = 0x7683bfaULL,
   kRootLogicalBlock = 512,
 };
 struct RootDiskWindow {
@@ -113,6 +129,9 @@ static void hostWrite(unsigned offset, uint32_t value) { write32(gHost.hc, offse
 #include "RootQueue.h"
 #include "RootCommands.h"
 #include "RootLayout.h"
+#include "FactoryNvLayout.h"
+#include "FactoryNvAccess.h"
+#include "ModemFirmwareAccess.h"
 
 static bool transportFailure(const char *why) {
   gHost.ready = false;
@@ -255,6 +274,8 @@ public:
   IOReturn reportMediaState(bool *v, bool *changed) override { *v = online && gHost.ready; if (changed) *changed = false; return kIOReturnSuccess; }
   IOReturn doSynchronizeCache() override { return hostSyncCache(); }
   IOReturn doSynchronize(UInt64, UInt64, IOOptionBits) override { return doSynchronizeCache(); }
+  uint64_t windowBase() const { return window.baseByte; }  // THOR WITNESS V234: the slot's block map
+  uint64_t windowBytes() const { return window.size; }     // THOR WITNESS V235: bounds of the fallback scan
   IOReturn getWriteCacheState(bool *v) override { *v = false; return kIOReturnSuccess; }
   IOReturn setWriteCacheState(bool) override { return kIOReturnNotWritable; }
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *, UInt64, UInt64, IOStorageAttributes *, IOStorageCompletion *) override;
@@ -502,6 +523,7 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
   if (!online || !gHost.ready) return kIOReturnNotReady;
   uint64_t done = 0, bytes = count * kRootLogicalBlock;
   IOReturn result = kIOReturnSuccess;
+  bool shortDescriptorCopy = false;
   IOLockLock(mutex);
   while (done < bytes) {
     const uint64_t absolute = window.baseByte + block * kRootLogicalBlock + done;
@@ -533,8 +555,13 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
       if (result == kIOReturnSuccess) {
         uint8_t *data = gHost.virt + kDataOffset + inside;
         uint64_t copied = write ? buffer->readBytes(done, data, take) : buffer->writeBytes(done, data, take);
-        if (copied != take) result = kIOReturnUnderrun;
-        else if (write) result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
+        if (copied != take) {
+          // A short caller copy does not affect UFS transport ownership. On a
+          // read, count bytes delivered. On a write, never submit this chunk.
+          shortDescriptorCopy = true;
+          if (!write && copied < take) done += copied;
+          result = kIOReturnUnderrun;
+        } else if (write) result = hostWrite4kLocked(0, absolute / 4096, physicalBlocks);
       }
     }
     IOLockUnlock(gHost.lock);
@@ -542,11 +569,110 @@ IOReturn PongUfsBlock::doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block
     done += take;
   }
   IOLockUnlock(mutex);
-  if (result != kIOReturnSuccess && result != kIOReturnNotWritable)
+  if (result != kIOReturnSuccess && result != kIOReturnNotWritable && !shortDescriptorCopy)
     transportFailure(write ? "block write failed" : "block read failed");
+  // THOR WITNESS V233: "the storage answered this recently" (status 0) or the error it returned.
+  if (&thor_witness_storage) thor_witness_storage((int)result);
   completion->action(completion->target, completion->parameter, result, done);
   return kIOReturnSuccess;
 }
+// THOR WITNESS V234: the panic record's raw channel.
+//
+// A panicking kernel cannot write a file, so the record goes straight to the blocks that APFS
+// has already given to a pre-allocated file (see thor_witness_slot_prepare in kern_exec.c).
+// The owner proves the mapping before any panic by reading blocks back here.  Normal-context
+// calls take the controller lock.  The panic-context write takes none: every other CPU is
+// halted, and the write is refused unless the controller is idle, so a CPU that was halted
+// inside the driver keeps its command and its buffer.
+// THOR WITNESS V235: where the device behind a file system starts inside the UFS LUN.
+//
+// v234 took the window's first byte (thor_ufs_window_of_bsd) as the origin of the file system's
+// blocks and every proof failed ("block 0 does not match its file").  A read-only check from TWRP
+// on 2026-11-25 showed why: the Data window holds a GPT whose single APFS partition begins 1 MiB
+// into the window, and the slot file's blocks sit exactly at partition start + block * 4096.
+// VNOP_BLOCKMAP counts from the container device, which is that partition, not the window.
+// Here the origin is the window start plus the "Base" of every IOMedia between the file system's
+// own device and the window.  The caller still proves the result block by block (the volume's own
+// base and the bare window are kept as alternatives), so nothing is trusted blindly.
+struct thor_ufs_device_place {
+  uint64_t window_base;   /* first byte of the SHNGROOT window inside the UFS LUN */
+  uint64_t window_bytes;  /* its size */
+  uint64_t stack_offset;  /* bytes between the window start and the outermost IOMedia below the device */
+  uint64_t own_base;      /* the device's own IOMedia base, 0 for a whole disk */
+};
+extern "C" int thor_ufs_container_of_bsd (int major, int minor, struct thor_ufs_device_place *place) {
+  // 1 when a SHNGROOT window backs the block device, and *place describes it; 0 otherwise.
+  // IOStorageFamily is a kext loaded at start, so its class is not linked here: an IOMedia in the
+  // chain is recognised by its "Base" and "Size" properties, not by OSDynamicCast.
+  static const auto media_base = [](IOService *service) -> uint64_t {
+    if (!service || !OSDynamicCast (OSNumber, service->getProperty ("Size")))
+      return 0;
+    OSNumber *base = OSDynamicCast (OSNumber, service->getProperty ("Base")    /* kIOMediaBaseKey */);
+    return base ? base->unsigned64BitValue () : 0;
+  };
+  OSDictionary *matching = IOService::serviceMatching ("IOMedia");
+  OSIterator *iterator = matching ? IOService::getMatchingServices (matching) : nullptr;
+  int found = 0;
+  while (iterator && !found) {
+    IOService *media = OSDynamicCast (IOService, iterator->getNextObject ());
+    if (!media) break;
+    OSNumber *maj = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMajorKey));
+    OSNumber *min = OSDynamicCast (OSNumber, media->getProperty (kIOBSDMinorKey));
+    if (!maj || !min || maj->unsigned32BitValue () != uint32_t (major) ||
+        min->unsigned32BitValue () != uint32_t (minor)) continue;
+    uint64_t offset = 0;
+    const uint64_t own = media_base (media);
+    for (IOService *provider = media->getProvider (); provider; provider = provider->getProvider ()) {
+      offset += media_base (provider);
+      PongUfsBlock *block = OSDynamicCast (PongUfsBlock, provider);
+      if (block) {
+        place->window_base = block->windowBase ();
+        place->window_bytes = block->windowBytes ();
+        place->stack_offset = offset;
+        place->own_base = own;
+        found = 1;
+        break;
+      }
+    }
+  }
+  if (iterator) iterator->release ();
+  return found;
+}
+
+extern "C" int thor_ufs_raw_read (uint64_t byte, void *data, uint32_t blocks) {
+  if (!data || (byte & 4095) || !blocks || blocks > kDataMax / 4096) return kIOReturnBadArgument;
+  if (!gHost.lock) return kIOReturnNotReady;
+  IOLockLock (gHost.lock);
+  IOReturn status = hostRead4kLocked (0, byte / 4096, blocks);
+  if (status == kIOReturnSuccess) memcpy (data, gHost.virt + kDataOffset, size_t (blocks) * 4096);
+  IOLockUnlock (gHost.lock);
+  return status;
+}
+
+extern "C" int thor_ufs_raw_write (uint64_t byte, const void *data, uint32_t blocks, int panic) {
+  if (!data || (byte & 4095) || !blocks || blocks > kDataMax / 4096) return kIOReturnBadArgument;
+  if (!panic) {
+    if (!gHost.lock) return kIOReturnNotReady;
+    IOLockLock (gHost.lock);
+  }
+  IOReturn status = kIOReturnSuccess;
+  if (panic && read32 (gHost.hc, 0x58) != 0) status = kIOReturnBusy;  // a command is in flight
+  for (uint32_t i = 0; i < blocks && status == kIOReturnSuccess; ++i) {
+    memcpy (gHost.virt + kDataOffset, static_cast<const uint8_t *> (data) + size_t (i) * 4096, 4096);
+    status = hostWrite4kLocked (0, byte / 4096 + i, 1);  // WRITE(10) with FUA
+  }
+  if (status == kIOReturnSuccess) {
+    // SYNCHRONIZE CACHE(10) without the lock hostSyncCache() takes: the record has to reach
+    // the medium before the phone is reset.
+    uint8_t cdb[10] = { 0x35 };
+    uint32_t scsi = 0;
+    IOReturn sync = hostScsiDir (0, cdb, 10, 0, 0, 10000000, &scsi);
+    if (sync != kIOReturnSuccess && !panic) status = sync;
+  }
+  if (!panic) IOLockUnlock (gHost.lock);
+  return status;
+}
+
 extern "C" bool pong_ufs_transport_start(IOService *provider) {
   if (gTransportAttempted) {
     IOLog("PONG_UFS: transport attempt already completed; skip duplicate match\n");
@@ -618,3 +744,43 @@ extern "C" bool pong_ufs_transport_start(IOService *provider) {
 }
 
 extern "C" bool pong_ufs_ready(void) { return __atomic_load_n(&gWifiUfsReady,__ATOMIC_ACQUIRE)!=0; }
+
+// The RMTFS layer supplies a partition slot, never an arbitrary LUN or LBA.
+extern "C" int pong_ufs_factory_nv(unsigned slot, uint64_t offset, void *dst, uint32_t count, uint64_t *bytes)
+{
+  return factoryNvAccess(slot, offset, dst, count, bytes);
+}
+
+extern "C" void pong_thor_modem_fw_preflight(void)
+{
+  modemFirmwarePreflight();
+}
+
+extern "C" int pong_thor_modem_load_firmware(uint64_t base, uint64_t length,
+                                             ThorModemWrite write, void *context)
+{
+#if defined(THOR_MODEM_PREFLIGHT_SLOT) && (THOR_MODEM_PREFLIGHT_SLOT == 0 || THOR_MODEM_PREFLIGHT_SLOT == 1)
+  return modemFirmwareLoad(base, length, write, context);
+#else
+  return ENOTSUP;
+#endif
+}
+
+#if defined(THOR_MODEM_PREFLIGHT_SLOT) && (THOR_MODEM_PREFLIGHT_SLOT == 0 || THOR_MODEM_PREFLIGHT_SLOT == 1)
+extern "C" int pong_thor_wifi_firmware(const char *name, void *destination, uint32_t capacity,
+                                             uint32_t *bytes)
+{
+  if (!name || !destination || !bytes) return EINVAL;
+  return thorWifiFirmwareRead(name, static_cast<uint8_t *>(destination), capacity, bytes);
+}
+extern "C" int pong_thor_adsp_read_metadata(void *destination, uint32_t capacity)
+{
+  if (!destination || capacity < ThorAdspFirmware::mdtBytes) return EINVAL;
+  return thorAdspFirmwareAccess(destination,nullptr,nullptr);
+}
+extern "C" int pong_thor_adsp_load_firmware(uint64_t base, uint64_t size, ThorModemWrite write, void *context)
+{
+  if (base!=ThorAdspFirmware::base || size!=ThorAdspFirmware::size || !write) return EINVAL;
+  return thorAdspFirmwareAccess(nullptr,write,context);
+}
+#endif

@@ -197,6 +197,34 @@ static IOReturn hostScsiDir (uint8_t lun, const uint8_t *cdb, unsigned cdbLength
                   cdb[1] == 0x08 && cdb[6] == 0 && cdb[9] == 0 && lun == 0 &&
                   ((unsigned(cdb[7]) << 8) | cdb[8]) != 0 &&
                   dataBytes == (((unsigned(cdb[7]) << 8) | cdb[8]) * 4096U));
+  if (lun == kFactoryNvLun) {
+    static constexpr uint8_t tur[6] = {}, capacity[10] = {0x25};
+    allowed = (cdbLength == sizeof(tur) && !direction && !dataBytes &&
+               memcmp(cdb, tur, sizeof(tur)) == 0) ||
+              (cdbLength == sizeof(capacity) && direction == 2 && dataBytes == 8 &&
+               memcmp(cdb, capacity, sizeof(capacity)) == 0);
+    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 &&
+        cdb[1] == 0 && cdb[6] == 0 && cdb[9] == 0 && gHost.factoryNvBlocks == kFactoryNvLunBlocks) {
+      const uint64_t lba = loadBe32(cdb + 2);
+      const uint32_t blocks = (uint32_t(cdb[7]) << 8) | cdb[8];
+      allowed = blocks && dataBytes == blocks * kFactoryNvBlockBytes && lba < gHost.factoryNvBlocks &&
+          blocks <= gHost.factoryNvBlocks - lba;
+    }
+  }
+  if (lun == kModemFirmwareLun) {
+    static constexpr uint8_t tur[6] = {}, capacity[10] = {0x25};
+    allowed = (cdbLength == sizeof(tur) && !direction && !dataBytes &&
+               memcmp(cdb, tur, sizeof(tur)) == 0) ||
+              (cdbLength == sizeof(capacity) && direction == 2 && dataBytes == 8 &&
+               memcmp(cdb, capacity, sizeof(capacity)) == 0);
+    if (cdb[0] == 0x28 && cdbLength == 10 && direction == 2 &&
+        !cdb[1] && !cdb[6] && !cdb[9] && gHost.modemFirmwareBlocks == kModemFirmwareLunBlocks) {
+      const uint64_t lba = loadBe32(cdb + 2);
+      const uint32_t blocks = (uint32_t(cdb[7]) << 8) | cdb[8];
+      allowed = dataBytes == blocks * kModemFirmwareBlockBytes &&
+          modemFirmwareReadAllowed(lba, blocks, gHost.modemFirmwareGptVerified);
+    }
+  }
   if (!allowed) return kIOReturnUnsupported;
   if (!hostClearUcd ()) return kIOReturnNotReady;
   uint8_t *ucd = gHost.virt + kUcdOffset;
@@ -274,8 +302,11 @@ static IOReturn hostQueryRead (uint8_t opcode, uint8_t idn, uint32_t *value)
 static IOReturn hostRead4kLocked (uint8_t lun, uint64_t lba, uint32_t blocks)
 {
   if (!gHost.ready || gHost.poisoned) return kIOReturnNotReady;
+  uint64_t capacity = gHost.blocks;
+  if (lun == kFactoryNvLun) capacity = gHost.factoryNvBlocks;
+  if (lun == kModemFirmwareLun) capacity = gHost.modemFirmwareBlocks;
   if (!blocks || blocks > kDataMax / 4096 || lba > 0xffffffffULL - (blocks - 1) ||
-      lba + blocks > gHost.blocks) {
+      lba + blocks > capacity) {
     return kIOReturnBadArgument;
   }
   gRootDiagnostic.lba = lba;
