@@ -673,6 +673,24 @@ extern "C" int thor_ufs_raw_write (uint64_t byte, const void *data, uint32_t blo
   return status;
 }
 
+// THOR OS PATCH V249: the changed blocks of the system window are a payload of the kernel (bsd/kern/thor_os_patch.h);
+// they are applied before any window is published and mounted.  Both calls run with gHost.lock held by the caller
+// and use the shared DMA payload, which is the caller's buffer.
+extern "C" int thor_os_patch_apply(int (*read_blocks)(void *, uint64_t, uint32_t, uint8_t *),
+                                   int (*write_blocks)(void *, uint64_t, uint32_t, const uint8_t *), void *context,
+                                   uint8_t *buffer, uint32_t buffer_blocks, uint64_t window_bytes)
+    __attribute__((weak_import));
+
+static int thorOsPatchRead(void *context, uint64_t block, uint32_t blocks, uint8_t *buffer) {
+  (void)context; (void)buffer;
+  return hostRead4kLocked(0, gRootWindows[0].baseByte / 4096 + block, blocks) == kIOReturnSuccess ? 0 : 1;
+}
+
+static int thorOsPatchWrite(void *context, uint64_t block, uint32_t blocks, const uint8_t *data) {
+  (void)context; (void)data;
+  return hostWrite4kLocked(0, gRootWindows[0].baseByte / 4096 + block, blocks) == kIOReturnSuccess ? 0 : 1;
+}
+
 extern "C" bool pong_ufs_transport_start(IOService *provider) {
   if (gTransportAttempted) {
     IOLog("PONG_UFS: transport attempt already completed; skip duplicate match\n");
@@ -725,6 +743,17 @@ extern "C" bool pong_ufs_transport_start(IOService *provider) {
       break;
     }
     if (!found) return transportFailure("required SHNGROOT window missing");
+  }
+  // THOR OS PATCH V249: nothing is written unless every record of the patch is, right here, the original or
+  // already the new content; the storage write path must be enabled (pong_ufs_readwrite).  gRootWindows[0] is
+  // the OS window.  A failure of the patch is logged and leaves the boot as it was.
+  if (&thor_os_patch_apply) {
+    IOLockLock(gHost.lock);
+    if (gHost.ready && !gHost.poisoned && gHost.writable && !strcmp(gRootWindows[0].name, "OS") &&
+        !(gRootWindows[0].baseByte & 4095))
+      (void)thor_os_patch_apply(thorOsPatchRead, thorOsPatchWrite, nullptr, gHost.virt + kDataOffset,
+                                kDataMax / 4096, gRootWindows[0].size);
+    IOLockUnlock(gHost.lock);
   }
   bool rootPublished = false;
   for (unsigned index = 0; index < gRootWindowCount; ++index) {
