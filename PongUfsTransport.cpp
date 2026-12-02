@@ -134,6 +134,7 @@ static void hostWrite(unsigned offset, uint32_t value) { write32(gHost.hc, offse
 #include "FactoryNvLayout.h"
 #include "FactoryNvAccess.h"
 #include "ModemFirmwareAccess.h"
+#include "ThorModemFiles.h"     /* v279: the modem's files read by path (a header of its own: see its top) */
 
 static bool transportFailure(const char *why) {
   gHost.ready = false;
@@ -328,6 +329,8 @@ static unsigned native_pong_log_ufs_window_media(const char *windowKey) {
   IOLog("PONG APFS: window media count=%u window=%s\n", candidates, windowKey);
   return candidates;
 }
+
+#include "ThorModemFiles.inc"   /* v279: the two functions, at global scope (the file's helpers are those above) */
 
 // Development APFS handoff: resolve a unique APFS IOMedia by its observed
 // volume UUID and prove that it descends from the matching SHNGROOT UFS window.
