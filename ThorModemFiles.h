@@ -7,14 +7,11 @@
 //
 // Only the two modem partitions are reachable (the preflight's admission), every read is bounded, and nothing is
 // written.  Paths are relative to the volume's root ("image/modem_pr/mcfg/configs/..."), compared without case.
+// One call admits the volume, walks the path and reads the whole file: a call per 32 KiB chunk re-verified the GPT and
+// re-walked the FAT every time (a 4 MiB file cost 129 verifications, each holding the storage lock over several commands).
 #pragma once
 #include <sys/errno.h>
 
-struct ThorModemFileProbe;
-
-// Size of the file at `path` (relative to the volume's root).  0 on success, ENOENT when the volume or the path is
-// not there, EIO when a read failed.
-extern "C" int thor_modem_file_size(const char *path, uint64_t *bytes);
-// Reads up to *bytes at `offset` of that file into `dst`; on success sets *bytes to what was read (the rest of the
-// file when the range passes its end).  The volume's FAT is walked at every call.
-extern "C" int thor_modem_file_read(const char *path, uint64_t offset, void *dst, uint32_t *bytes);
+// Reads the whole file at `path` into `dst` (capacity `cap` bytes); on success sets *bytes to its size.  ENOENT when
+// the volume or the path is not there (or it is a directory), E2BIG when it does not fit, EIO when a read failed.
+extern "C" int thor_modem_file_load(const char *path, void *dst, uint32_t cap, uint32_t *bytes);
